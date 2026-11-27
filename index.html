@@ -593,6 +593,8 @@
 
     /* ---------- Divers ---------- */
     .btn-row { display: flex; gap: 10px; flex-wrap: wrap; }
+    .empty-alert .btn-row .btn { flex: 0 0 auto; }
+    .empty-alert { align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; background: rgba(246,185,65,0.14); border: 1px solid rgba(246,185,65,0.5); color: #FFE3A3; border-radius: 14px; padding: 12px 16px; margin-bottom: 14px; }
     .btn-row .btn { width: auto; flex: 1 1 200px; }
     .shortnames-preview { display: flex; flex-wrap: wrap; gap: 6px; }
     .sn-chip { font-size: 0.82rem; background: var(--card); border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px; color: var(--muted); }
@@ -850,11 +852,12 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       try {
         const m = JSON.parse(safeStorage.getItem('eps_meta') || 'null');
         if (m && m.list) localCache.groups = m.list;
+        if (m && m.deleted) localCache.deletedGroups = m.deleted;
         if (m && m.activeGroup && !safeStorage.getItem('eps_current_group')) localCache.activeGroup = m.activeGroup;
       } catch (e) {}
     })();
     function saveLocalMeta() {
-      safeStorage.setItem('eps_meta', JSON.stringify({ activeGroup: localCache.activeGroup, list: localCache.groups }));
+      safeStorage.setItem('eps_meta', JSON.stringify({ activeGroup: localCache.activeGroup, list: localCache.groups, deleted: localCache.deletedGroups || {} }));
     }
 
     function getLocalGroupData(groupId) {
@@ -1034,6 +1037,8 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
     let flushing = false;
     let flushTimer = null;
     let lastSyncError = null;
+    // Compteurs de changements : servent à détecter qu'une lecture serveur est devenue périmée
+    let localWriteGen = 0, remoteEventGen = 0, flushGen = 0;
 
     function persistQueue() {
       safeStorage.setItem(QUEUE_KEY, JSON.stringify(syncQueue.map(o => { const c = { ...o }; delete c.inflight; return c; })));
@@ -1094,6 +1099,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
           }
           const sent = new Set(batch);
           syncQueue = syncQueue.filter(o => !sent.has(o));
+          flushGen++;
           persistQueue();
           lastSyncError = null;
           updateConnectionPills();
@@ -1168,6 +1174,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
     // ---------- Écriture locale + mise en file ----------
     async function update(dummyRef, updates) {
       if (!updates || typeof updates !== 'object') return;
+      localWriteGen++;
       const touched = new Map(); // groupId -> { cats:Set, whole:Set, items:Set("cat/id"), config:bool }
       const touch = (g) => { if (!touched.has(g)) touched.set(g, { cats: new Set(), whole: new Set(), items: new Set() }); return touched.get(g); };
       let metaModified = false;
@@ -1189,11 +1196,15 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
           if (val === null) {
             delete localCache.groups[groupId];
             delete localCache.data[groupId];
+            localCache.deletedGroups = { ...(localCache.deletedGroups || {}), [groupId]: Date.now() };
             ['config', ...COLLECTIONS].forEach(c => safeStorage.removeItem(`eps_db_${groupId}_${c}`));
             enqueue({ kind: 'deleteGroup', group: groupId });
             metaModified = true;
           } else {
             localCache.groups[groupId] = true;
+            if (localCache.deletedGroups && localCache.deletedGroups[groupId]) {
+              const d = { ...localCache.deletedGroups }; delete d[groupId]; localCache.deletedGroups = d;
+            }
             const grp = getLocalGroupData(groupId);
             if (val && typeof val === 'object') {
               const t = touch(groupId);
@@ -1254,7 +1265,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       }
       if (metaModified) {
         saveLocalMeta();
-        enqueue({ kind: 'upsert', group: '_meta_', path: 'groups', data: { activeGroup: localCache.activeGroup, list: localCache.groups } });
+        enqueue({ kind: 'upsert', group: '_meta_', path: 'groups', data: { activeGroup: localCache.activeGroup, list: localCache.groups, deleted: localCache.deletedGroups || {} } });
       }
 
       for (const [groupId, t] of touched) t.cats.forEach(c => notifyGroupCategory(groupId, c));
@@ -1330,11 +1341,19 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       });
     }
 
-    async function loadGroupFromSupabase(groupId) {
+    async function loadGroupFromSupabase(groupId, attempt = 0) {
       if (!supabaseClient || !isSupabaseConfigured()) return;
       const grp = getLocalGroupData(groupId);
       try {
+        const gens = [localWriteGen, remoteEventGen, flushGen];
         const rows = await fetchAllRows(groupId);
+        // Si quelque chose a changé pendant la lecture (ajout d'élèves, match reçu, envoi terminé),
+        // la photo du serveur est peut-être déjà dépassée : on ne l'applique pas, on relit un peu plus tard.
+        const stale = gens[0] !== localWriteGen || gens[1] !== remoteEventGen || gens[2] !== flushGen;
+        if (stale && attempt < 5) {
+          setTimeout(() => loadGroupFromSupabase(groupId, attempt + 1), 1200 + attempt * 800);
+          return;
+        }
         if (rows.length === 0) {
           // Classe neuve côté serveur : on envoie l'état local
           enqueue({ kind: 'upsert', group: groupId, path: 'config', data: grp.config || {} });
@@ -1362,7 +1381,12 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
         applyPendingToState(state, groupId);
 
         if (state.config) grp.config = state.config;
-        COLLECTIONS.forEach(c => { grp[c] = state[c]; });
+        if (stale) {
+          // Toujours en mouvement après plusieurs essais : fusion prudente, on n'efface rien localement
+          COLLECTIONS.forEach(c => { grp[c] = { ...(grp[c] || {}), ...state[c] }; });
+        } else {
+          COLLECTIONS.forEach(c => { grp[c] = state[c]; });
+        }
         ['config', ...COLLECTIONS].forEach(c => saveToStorage(groupId, c, grp[c]));
 
         // Conversion des lignes v1 en lignes v2
@@ -1381,14 +1405,43 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       }
     }
 
+    // Fusionne une liste de classes reçue avec celle de l'appareil : une classe n'en sort
+    // que si elle a été explicitement supprimée (pierre tombale "deleted").
+    function mergeGroupList(remoteMeta, discovered) {
+      const deleted = { ...(localCache.deletedGroups || {}), ...((remoteMeta && remoteMeta.deleted) || {}) };
+      const merged = { ...(localCache.groups || {}), ...((remoteMeta && remoteMeta.list) || {}) };
+      (discovered || []).forEach(g => { merged[g] = true; });
+      Object.keys(deleted).forEach(g => { delete merged[g]; });
+      if (!Object.keys(merged).length) merged[localCache.activeGroup || 'Classe_1'] = true;
+      localCache.deletedGroups = deleted;
+      const changed = JSON.stringify(Object.keys(merged).sort()) !== JSON.stringify(Object.keys(localCache.groups || {}).sort());
+      localCache.groups = merged;
+      return changed;
+    }
+
+    async function discoverGroupsOnServer() {
+      try {
+        const { data, error } = await supabaseClient.from(SB_TABLE).select('group_id').eq('path', 'config');
+        if (error || !data) return [];
+        return [...new Set(data.map(r => r.group_id))].filter(g => g && g !== '_meta_');
+      } catch (e) { return []; }
+    }
+
     async function loadMetaFromSupabase() {
       if (!supabaseClient || !isSupabaseConfigured()) return;
       try {
         const { data: row, error } = await supabaseClient
           .from(SB_TABLE).select('data').eq('group_id', '_meta_').eq('path', 'groups').maybeSingle();
         if (error) { console.warn("Erreur chargement meta Supabase:", error); return; }
+        const discovered = await discoverGroupsOnServer();
         if (row && row.data) {
-          if (row.data.list) { localCache.groups = row.data.list; notifyListeners('groups'); }
+          const before = JSON.stringify(Object.keys((row.data && row.data.list) || {}).sort());
+          mergeGroupList(row.data, discovered);
+          notifyListeners('groups');
+          if (JSON.stringify(Object.keys(localCache.groups).sort()) !== before) {
+            enqueue({ kind: 'upsert', group: '_meta_', path: 'groups', data: { activeGroup: localCache.activeGroup, list: localCache.groups, deleted: localCache.deletedGroups || {} } });
+            scheduleFlush(100);
+          }
           if (row.data.activeGroup) { localCache.activeGroup = row.data.activeGroup; notifyListeners('activeGroup'); }
           saveLocalMeta();
         } else {
@@ -1409,6 +1462,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
     }
 
     function applyRemoteRow(groupId, path, data, isDelete) {
+      remoteEventGen++;
       if (hasPendingFor(groupId, path)) return; // notre modification locale non envoyée est prioritaire
       const grp = getLocalGroupData(groupId);
       if (path === 'config') {
@@ -1467,7 +1521,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
         .on('postgres_changes', { event: '*', schema: 'public', table: SB_TABLE, filter: `group_id=eq._meta_` }, (payload) => {
           if (payload.new && payload.new.path === 'groups' && !hasPendingFor('_meta_', 'groups')) {
             const meta = payload.new.data || {};
-            if (meta.list) { localCache.groups = meta.list; notifyListeners('groups'); }
+            if (meta.list) { mergeGroupList(meta, []); notifyListeners('groups'); }
             if (meta.activeGroup && meta.activeGroup !== localCache.activeGroup) {
               localCache.activeGroup = meta.activeGroup;
               notifyListeners('activeGroup');
@@ -1638,6 +1692,11 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       { id: 'q5', type: 'three_opponents', text: '🌍 Bats 3 adversaires différents', bonus: 3 },
       { id: 'q6', type: 'five_matches', text: '🔥 Joue 5 matchs dans la séance', bonus: 2 }
     ];
+
+    // Nom de classe utilisable comme identifiant (« / » et autres caractères réservés remplacés)
+    function formatGroupName(name) {
+      return String(name || '').trim().replace(/[\/\\#?%]+/g, '-').replace(/\s+/g, '_');
+    }
 
     function getGroupPath(subpath) {
       return `groups/${currentGroup}/${subpath}`;
@@ -3759,6 +3818,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
             <a href="${getSupabaseConfigUrl({ role: 'board' })}" target="_blank" class="tab-btn" style="text-decoration:none;"><span class="tab-ico">📺</span>Écran projeté</a>
           </nav>
           <main class="prof-main">
+          <div id="empty-class-alert" class="empty-alert" style="display:none;"></div>
 
           <!-- TAB 1: CLASSEMENT -->
           <div id="tab-ranking">
@@ -4173,6 +4233,10 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
               </div>
               <input type="file" id="restore-file" accept=".json,application/json" style="display:none;">
               <p class="rule-line" id="last-backup-info" style="margin:10px 0 0 0;"></p>
+              <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-top:10px; padding-top:10px; border-top:1px solid var(--line);">
+                <p class="rule-line" id="auto-backup-info" style="margin:0;"></p>
+                <button class="btn btn-sm btn-secondary" id="btn-restore-auto">♻️ Restaurer la copie automatique</button>
+              </div>
             </div>
 
             <div class="card" style="margin-top:15px;">
@@ -4341,7 +4405,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       document.getElementById('btn-rename-group').onclick = async () => {
         const newName = prompt("Nouveau nom pour cette classe :", currentGroup.replace(/_/g, ' '));
         if (newName && newName.trim()) {
-          const formatted = newName.trim().replace(/\s+/g, '_');
+          const formatted = formatGroupName(newName);
           if (formatted === currentGroup) return;
 
           if (localCache.groups[formatted] && !confirm(`La classe "${formatted.replace(/_/g, ' ')}" existe déjà. La remplacer ?`)) return;
@@ -4364,7 +4428,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
       document.getElementById('btn-add-group').onclick = async () => {
         const name = prompt("Nom de la nouvelle classe (ex: 4E A, EPS Jeudi) :");
         if (name && name.trim()) {
-          const formatted = name.trim().replace(/\s+/g, '_');
+          const formatted = formatGroupName(name);
           currentGroup = formatted;
           safeStorage.setItem('eps_current_group', currentGroup);
           
@@ -4388,6 +4452,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
         setupProfPresence();
         onSupabaseReady(() => { if (!profPresenceChannel) setupProfPresence(); });
         renderBackupInfo();
+        renderEmptyClassAlert();
 
         profListeners.push(onValue(ref(db, getGroupPath('config')), (snap) => {
           const cfg = snap.val() || {};
@@ -4446,6 +4511,8 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
           renderLiveTables();
           renderHistoryTable();
           renderShortNamesPreview();
+          scheduleAutoBackup();
+          renderEmptyClassAlert();
         }));
 
         profListeners.push(onValue(ref(db, getGroupPath('poules')), (snap) => {
@@ -5599,6 +5666,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
         if (dup) dup.textContent = currentGroup.replace(/_/g, ' ');
       }
       document.getElementById('btn-backup-class').onclick = downloadBackup;
+      document.getElementById('btn-restore-auto').onclick = restoreAutoBackup;
       document.getElementById('btn-backup-all').onclick = () => {
         const groups = {};
         Object.keys(localCache.groups || {}).forEach(g => { groups[g] = getRawGroup(g); });
@@ -5623,7 +5691,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
             const choice = prompt(`La classe « ${g.replace(/_/g, ' ')} » existe déjà (sauvegarde du ${when}).\n\n` +
               `• Laissez ce nom pour REMPLACER la classe actuelle par la sauvegarde.\n• Ou tapez un autre nom pour la restaurer à côté.`, g.replace(/_/g, ' '));
             if (choice === null) continue;
-            target = choice.trim().replace(/\s+/g, '_') || g;
+            target = formatGroupName(choice) || g;
             if (target === g && !confirm(`Remplacer « ${g.replace(/_/g, ' ')} » par la sauvegarde ? Les données actuelles de cette classe seront perdues.`)) continue;
           }
           const src = groups[g] || {};
@@ -5653,7 +5721,7 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
         const proposal = `${currentGroup.replace(/_/g, ' ')} (copie)`;
         const name = prompt("Nom de la nouvelle classe :", proposal);
         if (!name || !name.trim()) return;
-        const formatted = name.trim().replace(/\s+/g, '_');
+        const formatted = formatGroupName(name);
         if (localCache.groups[formatted]) return showToast("⚠️ Une classe porte déjà ce nom", 'warning');
         const raw = getRawGroup(currentGroup);
         // Même ordre de départ que la classe d'origine (capital initial 100, 99, 98…)
@@ -5675,6 +5743,56 @@ CREATE POLICY "Accès Public EPS Tournoi" ON public.tournoi_data
           attachListeners();
         }
       };
+
+      // ---------- Copie automatique de secours (sur cet appareil) ----------
+      let autoBackupTimer = null;
+      function autoBackupKey(g) { return `eps_autobackup_${g}`; }
+      function readAutoBackup(g) {
+        try { return JSON.parse(safeStorage.getItem(autoBackupKey(g)) || 'null'); } catch (e) { return null; }
+      }
+      function scheduleAutoBackup() {
+        if (autoBackupTimer) clearTimeout(autoBackupTimer);
+        const g = currentGroup;
+        autoBackupTimer = setTimeout(() => {
+          const raw = getRawGroup(g);
+          const count = Object.keys(raw.players || {}).length;
+          if (!count) return; // on ne remplace jamais une bonne copie par une classe vide
+          safeStorage.setItem(autoBackupKey(g), JSON.stringify({ at: Date.now(), count, matches: Object.keys(raw.history || {}).length, data: raw }));
+          renderEmptyClassAlert();
+        }, 4000);
+      }
+      async function restoreAutoBackup() {
+        const bk = readAutoBackup(currentGroup);
+        if (!bk || !bk.data) return showToast("Aucune copie automatique pour cette classe sur cet appareil", "warning");
+        const when = new Date(bk.at).toLocaleString('fr-FR');
+        if (!confirm(`Restaurer « ${currentGroup.replace(/_/g, ' ')} » telle qu'elle était le ${when} (${bk.count} élèves, ${bk.matches || 0} matchs) ?`)) return;
+        const updates = {};
+        updates[`groups/${currentGroup}`] = bk.data;
+        await update(ref(db), updates);
+        showToast(`✅ Classe restaurée : ${bk.count} élèves`);
+      }
+      function renderEmptyClassAlert() {
+        const box = document.getElementById('empty-class-alert');
+        if (!box) return;
+        const bk = readAutoBackup(currentGroup);
+        const empty = Object.keys(playersData || {}).length === 0;
+        if (empty && bk && bk.count > 0) {
+          box.innerHTML = `
+            <div><strong>⚠️ Cette classe apparaît vide sur cet appareil.</strong><br>
+            Une copie automatique du ${escapeHtml(new Date(bk.at).toLocaleString('fr-FR'))} contient ${bk.count} élèves et ${bk.matches || 0} matchs.</div>
+            <div class="btn-row" style="flex:0 0 auto;">
+              <button class="btn btn-sm btn-secondary" id="btn-empty-reload">🔄 Relire le serveur</button>
+              <button class="btn btn-sm btn-success" id="btn-empty-restore">♻️ Restaurer la copie</button>
+            </div>`;
+          box.style.display = 'flex';
+          document.getElementById('btn-empty-restore').onclick = restoreAutoBackup;
+          document.getElementById('btn-empty-reload').onclick = async () => { await loadGroupFromSupabase(currentGroup); showToast("Données relues depuis le serveur"); };
+        } else {
+          box.style.display = 'none';
+        }
+        const info = document.getElementById('auto-backup-info');
+        if (info) info.textContent = bk ? `Copie automatique sur cet appareil : ${new Date(bk.at).toLocaleString('fr-FR')} (${bk.count} élèves, ${bk.matches || 0} matchs)` : 'Pas encore de copie automatique pour cette classe.';
+      }
 
       // ---------- Records ----------
       function renderRecords() {
